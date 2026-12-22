@@ -214,6 +214,7 @@ struct SettingsView: View {
                         description: "Corner pip shown on the presence card"
                     ) {
                         Picker("", selection: $manager.smallImageMode) {
+                            Text("Artist photo").tag("artist")
                             Text("Apple Music icon").tag("applemusic")
                             Text("None").tag("none")
                         }
@@ -280,7 +281,7 @@ struct SettingsView: View {
                 Text("Apple Music Rich Presence for macOS")
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.6))
-                Text("Version 1.2")
+                Text("Version 1.3")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.4))
             }
