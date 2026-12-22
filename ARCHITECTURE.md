@@ -19,7 +19,7 @@ MacAMRP/
 │   ├── MacAMRPApp.swift           # App entry point, menu bar extra, first-launch trigger
 │   ├── ContentView.swift          # MenuBarView + SettingsWindowController
 │   ├── RichPresenceManager.swift  # Central coordinator (settings, track→presence logic)
-│   ├── MusicObserver.swift        # Apple Music observation (notifications + MediaRemote + AppleScript)
+│   ├── MusicObserver.swift        # Apple Music observation (notifications + AppleScript)
 │   ├── DiscordIPC.swift           # Discord Unix socket IPC protocol
 │   ├── iTunesArtworkFetcher.swift # iTunes Search API for album artwork URLs
 │   ├── SettingsView.swift         # Settings window UI (SwiftUI, tabbed)
@@ -39,11 +39,9 @@ Apple Music
     │  → Player Position omitted on macOS 26/27 for streaming tracks
     ▼
 MusicObserver
-    │  ① parseNotificationFallback — instant update with notification data
-    │  ② MRMediaRemoteGetNowPlayingInfo — attempt accurate position/duration
-    │     (returns empty dict on macOS 27 Beta — Operation not permitted, Code=3)
-    │  ③ queryPlayerPosition (AppleScript app-level) — reliable position fallback
-    │     `player position` is NOT affected by the macOS 26/27 current track bug
+    │  ① handleNotification — instant update with notification data
+    │  ② refresh (AppleScript) — playback position, seek detection,
+    │     and the track already playing at launch
     │
     │ onTrackChange: TrackInfo?
     ▼
@@ -105,8 +103,8 @@ The central `@Observable` class that owns all state. All settings are stored pro
 
 **Track flow:**
 1. `MusicObserver.onTrackChange` fires → `handleTrackChange(track)`
-2. Artwork cache check: if same track and URL cached → `updatePresence` directly
-3. Otherwise: start async `iTunesArtworkFetcher` task, send immediate update with fallback icon, send full update when artwork arrives
+2. Artwork cache check: if same name + artist + album (`TrackInfo.artworkKey`) → `updatePresence` directly
+3. Otherwise: start async `iTunesArtworkFetcher` task, send immediate update with fallback icon, send full update when artwork arrives. A failed request clears the key so the next update retries
 4. `updatePresence(for:artworkURL:)` builds `DiscordActivity` and calls `discord.setActivity`
 
 **Presence layout:**
@@ -137,57 +135,26 @@ struct TrackInfo: Equatable {
     let album: String
     let duration: TimeInterval?      // seconds; nil for streams where unavailable
     let playerPosition: TimeInterval? // current position in seconds
-    let playbackState: PlaybackState  // .playing / .paused / .stopped
+    let playbackState: PlaybackState  // .playing / .paused
 }
 ```
 
-**Three-layer data acquisition (in order):**
+**Two public sources:**
 
-#### Layer 1 — `com.apple.Music.playerInfo` distributed notification
+#### 1. `com.apple.Music.playerInfo` distributed notification
 
-Fires on play, pause, stop, and track change. Provides: `Name`, `Artist`, `Album`, `Player State`, `Total Time` (milliseconds — divide by 1000). `Player Position` is included for local/library tracks but **omitted on macOS 26/27 for streaming tracks**.
+Fires on play, pause, stop and track change. Provides `Name`, `Artist`, `Album`, `Player State` and `Total Time` (milliseconds). `Player Position` is omitted for streaming tracks. This source decides the current track and state, and is published immediately.
 
-Called `com.apple.Music.playerInfo` (not the old `iTunes` name) since macOS Catalina.
+#### 2. AppleScript snapshot
 
-This layer fires `onTrackChange` immediately so Discord sees the new track with no delay.
+One script returns the player state, `player position`, and the name, artist, album and duration of `current track`. It runs at launch, after every notification, and every 5 seconds while playing. It supplies:
+- the track already playing when the app launches
+- the playback position
+- seek detection (Music sends no notification for seeks): a jump of more than 5 seconds from the expected position
 
-#### Layer 2 — `MRMediaRemoteGetNowPlayingInfo` (MediaRemote private framework)
+The script checks that Music is running first, because a bare `tell` would launch it. `current track` is read inside its own `try`, so if it fails the position is still returned.
 
-Loaded dynamically via `dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW)`. Provides `kMRMediaRemoteNowPlayingInfoElapsedTime` + `kMRMediaRemoteNowPlayingInfoTimestamp` + `kMRMediaRemoteNowPlayingInfoPlaybackRate`, allowing accurate position calculation:
-
-```swift
-position = elapsed + Date().timeIntervalSince(mrTimestamp) * playbackRate
-```
-
-**⚠️ macOS 27 Beta limitation:** `MRMediaRemoteGetNowPlayingInfo` returns an empty dict with `kMRMediaRemoteFrameworkErrorDomain Code=3 "Operation not permitted"`. This API is gated behind a private entitlement not available to third-party apps on macOS 27 Beta. The callback fires but delivers no data. When this happens, the code falls through to Layer 3.
-
-`MRMediaRemoteRegisterForNowPlayingNotifications` is called as a bonus — if MediaRemote notifications ever become available, they'd trigger `fetchNowPlayingInfo`. Note: MediaRemote notification **constant names** (e.g. `kMRMediaRemoteNowPlayingInfoDidChangeNotification`) are NOT the same as their string values — attempting to register for them by name string doesn't work.
-
-#### Layer 3 — `player position` via AppleScript
-
-The reliable fallback when both layers above fail to provide position:
-
-```applescript
-tell application "Music"
-    if player state is playing then
-        return player position as string
-    end if
-    return "-1"
-end tell
-```
-
-**Why this works when other AppleScript fails:** `player position` is an **application-level property** of Music.app, not a property of `current track`. The macOS 26/27 AppleScript bug is specific to `current track` property access on streaming tracks (error -1728 "Can't get"). Application-level properties are unaffected.
-
-Called immediately via `pollPlayerPosition()` when `updateTrack` receives a track with `playerPosition == nil`. Also used by `checkForSeek()` every 5 seconds to detect user seeks.
-
-**Duration fallback chain:**
-1. MediaRemote `kMRMediaRemoteNowPlayingInfoDuration` (omitted for streaming on macOS 26/27)
-2. `currentTrack?.duration` carry-forward (set from the notification's `Total Time`)
-3. Notification `Total Time` / 1000 directly
-
-**Pause/unpause carry-forward:**
-
-On pause and unpause, `parseNotificationFallback` carries forward `duration` and `playerPosition` from `currentTrack` when it's the same track (`isSameTrack` check by name). This prevents the progress bar from disappearing between state transitions while the position poll is in flight.
+The script runs on the main thread, as `NSAppleScript` requires. On a background queue it hangs if it runs before the app's event loop has started. A 3-second timeout limits how long an unresponsive Music can block the app.
 
 ---
 
@@ -237,21 +204,17 @@ var buttons: [...]?
 
 Fetches album artwork URLs from the iTunes Search API. Results cached in-memory per album key.
 
-**Three-strategy search (in order):**
+**A cover is only returned when both the artist and the album title match.** Otherwise the presence shows the Apple Music icon.
 
-1. **Direct catalog lookup** by album ID extracted from `storeURL`: `itunes.apple.com/lookup?id={albumID}&entity=album`. Album ID is the last numeric path component of an Apple Music URL (`music.apple.com/us/album/name/{id}?i={trackID}`). Takes the first result directly since the ID is an exact match.
+**Search order (stops at the first exact album title):**
 
-2. **Album text search**: `itunes.apple.com/search?term={artist}+{album}&entity=album`. Results scored by album name + artist name match. **Requires a positive score** — no blind first-result fallback. Returning the wrong album (e.g. a Bill Withers compilation when searching for an OK Go album) is worse than returning nothing.
+1. **Album search** — one request, but Apple's index omits some albums.
+2. **Artist discography** — `search?entity=musicArtist`, then `lookup?id={artistId}&entity=album`. Finds albums that search omits.
+3. **Song search** — finds compilations, whose album artist differs from the track artist.
 
-3. **Song text search**: `itunes.apple.com/search?term={artist}+{track}&entity=song`. Requires both track name and artist to match. No fallback to first result.
+If none has the exact title, another edition of the same album (Deluxe, Remastered, "- Single", "- EP") is used. Labels such as "(Taylor's Version)" are not treated as editions. When the album title is unknown, a song search matching track and artist is used instead.
 
-**Scoring (`pickAlbumArtwork`):**
-- Exact album name match: +4
-- Album name contains query (or vice versa): +1–2
-- Artist name contains query (or vice versa): +2
-- Score ≤ 0: skip result (don't use)
-
-**`fetchArtistImageURL`**: separate method for artist image lookup, used optionally.
+Requests use the storefront of the user's region. "No match" is cached; failed requests are not.
 
 ---
 
@@ -311,36 +274,19 @@ First-launch splash screen shown once.
 
 ## Key Decisions & Gotchas
 
-### macOS 26/27 Tahoe — AppleScript `current track` Regression
+### AppleScript `current track` on macOS 26/27
 
-**Apple bug FB19908171.** Introduced in macOS 26.0, present through macOS 27 Beta 4+.
+Apple bug FB19908171: from macOS 26.0 through at least macOS 27 Beta 4, reading `current track` properties failed with error -1728 for streaming tracks outside the library. `player position` was unaffected.
 
-`current track` property access in Music.app's AppleScript dictionary throws **error -1728 ("Can't get")** for any track playing via Apple Music streaming that hasn't been explicitly added to the local library. Affected properties include:
-- `duration of current track`
-- `name of current track`
-- `track number of current track`
-- `track count of current track`
-- `store URL of current track`
+On macOS 27.2.1 (tested 2026-12-22) name, artist, album and duration all worked for a subscription track. Apple hasn't confirmed a fix, so the script still tolerates the failure. If it happens, only the track already playing at launch is missed; notifications cover everything else.
 
-**Unaffected (application-level properties):**
-- `player position` — works reliably for all track types
-- `player state` — works reliably
-- `current playlist` — generally works (playlist-level, not track-level)
+### MediaRemote — Removed
 
-**Impact on MacAMRP:**
-- Duration: obtained from `Total Time` in the distributed notification instead
-- Position: obtained via `player position` AppleScript (app-level, unaffected)
-- Store URL / track number: unavailable for streaming tracks; features depending on these have been removed
+`MRMediaRemoteGetNowPlayingInfo` needs a private entitlement and returns an empty dictionary to third-party apps (still true on macOS 27.2.1). The known way round it is to go through an entitled system binary (`mediaremote-adapter` uses `/usr/bin/perl`). That isn't worth it here: the notification and AppleScript already provide everything the app needs.
 
-### macOS 27 Beta — MediaRemote Permission Lock
+### Artwork — No Partial Matches
 
-`MRMediaRemoteGetNowPlayingInfo` (private framework) returns `kMRMediaRemoteFrameworkErrorDomain Code=3 "Operation not permitted"` on macOS 27 Beta. The framework loads successfully via `dlopen` and symbols resolve, but the info callback delivers an empty dict. This API is gated behind a private entitlement not available to third-party apps.
-
-MediaRemote **notification names** (e.g. `kMRMediaRemoteNowPlayingInfoDidChangeNotification`) cannot be used as raw strings — the exported `NSString*` constant values differ from the symbol names. Subscribing to `NotificationCenter.default` using the constant name as a literal string does not receive any events.
-
-### Artwork Fetcher — No Blind First-Result Fallback
-
-The earlier implementation of `pickAlbumArtwork` included `results.first` as a final fallback when no result scored positively. This caused visually wrong artwork (e.g. a Bill Withers compilation appearing for an OK Go album) because the iTunes Search API sometimes returns unrelated results first. The fallback was removed — a miss is better than a wrong result, and the song text search provides a separate fallback strategy.
+Earlier versions scored results and accepted any positive score, so an artist match alone was enough. Apple's album search omits Nothing But Thieves' "Stray Dogs", so their self-titled debut was shown instead. Artist and album must now both match.
 
 ### Menu Bar App + Dock Visibility
 
@@ -390,3 +336,4 @@ Requires macOS 26+ (Liquid Glass APIs, macOS 27 Beta targeted).
 **Version history:**
 - `1.0` — initial release
 - `1.1` — MediaRemote integration, macOS 26/27 resilience, artwork scorer fix, artist-as-presence-name
+- `1.2` — strict artwork matching with discography lookup, MediaRemote removed, Client ID and Discord disconnect fixes

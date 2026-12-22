@@ -2,13 +2,13 @@
 
 A macOS menu bar app that displays your currently playing Apple Music track as Discord Rich Presence.
 
-![macOS](https://img.shields.io/badge/macOS-26%2B-blue) ![Swift](https://img.shields.io/badge/Swift-6-orange) ![License](https://img.shields.io/badge/license-MIT-green) ![Version](https://img.shields.io/badge/version-1.1-brightgreen)
+![macOS](https://img.shields.io/badge/macOS-26%2B-blue) ![Swift](https://img.shields.io/badge/Swift-6-orange) ![License](https://img.shields.io/badge/license-MIT-green) ![Version](https://img.shields.io/badge/version-1.2-brightgreen)
 
 ## Features
 
 - **Now Playing** — automatically updates your Discord status with the current track and artist
 - **Progress Bar** — real-time playback position, works correctly on macOS 26/27 for streaming tracks
-- **Album Art** — fetches artwork via the iTunes Search API with relevance scoring (no wrong covers)
+- **Album Art** — fetches artwork via the iTunes Search API and only shows a cover when the artist and album both match
 - **Artist as Presence Name** — shows "Listening to [Artist]" instead of the app name
 - **Listening to / Playing** — choose between Discord activity types
 - **Customisable Images** — pick what appears as the large and small image on the presence card
@@ -34,21 +34,18 @@ On first launch, macOS will ask for permission to control Music.app — this is 
 
 ## How It Works
 
-MacAMRP uses a three-layer approach to get track data from Apple Music:
+MacAMRP gets track data from Apple Music through two public sources:
 
-1. **`com.apple.Music.playerInfo` distributed notifications** — detect track changes and state updates instantly. Provides track name, artist, album, and duration immediately.
+1. **`com.apple.Music.playerInfo` distributed notifications** — report track and state changes instantly, with name, artist, album and duration.
+2. **AppleScript** — supplies the playback position, detects seeking, and picks up the song already playing when the app launches.
 
-2. **MediaRemote private framework** — attempted for accurate playback position using the same source as the Control Center media overlay. Currently locked behind a private entitlement on macOS 27 Beta (`Operation not permitted`), so falls through to layer 3.
-
-3. **AppleScript `player position`** — app-level property query that reliably returns the current playback position. This is **not** affected by the macOS 26/27 regression that breaks `current track` property access for streaming tracks.
-
-Album artwork is fetched from the iTunes Search API using a multi-strategy scorer (direct catalog lookup → album text search → song text search). Results require a positive relevance score — no blind first-result fallback that could show the wrong cover art.
+Album artwork comes from the iTunes Search API: album search, then the artist's discography, then song search. If no result matches both the artist and the album, the Apple Music icon is shown instead.
 
 Discord communication happens over a local Unix socket (`/var/folders/.../discord-ipc-0`) using the Discord IPC protocol directly, with no OAuth or bot token required.
 
 ## macOS 26/27 Notes
 
-macOS 26 Tahoe introduced a regression (Apple FB19908171) where AppleScript access to `current track` properties (`duration`, `track number`, `store URL`, etc.) throws error -1728 for any Apple Music streaming track not in the local library. MacAMRP works around this by using application-level properties (`player position`) and the distributed notification's `Total Time` field for duration, both of which are unaffected.
+macOS 26 Tahoe introduced a regression (Apple FB19908171) where AppleScript couldn't read `current track` for streaming tracks outside the library. It worked in testing on macOS 27.2.1. If it fails on your version, everything still works except picking up a song that was already playing at launch.
 
 ## Settings
 
@@ -75,7 +72,7 @@ The app uses client ID `1483608868809605140`. To use your own:
 
 ## Architecture
 
-See [ARCHITECTURE.md](MacAMRP/ARCHITECTURE.md) for a full technical reference including component design, the macOS 26/27 AppleScript regression findings, MediaRemote investigation notes, and Discord IPC protocol details.
+See [ARCHITECTURE.md](MacAMRP/ARCHITECTURE.md) for a full technical reference including component design, macOS 26/27 findings, and Discord IPC protocol details.
 
 ## License
 

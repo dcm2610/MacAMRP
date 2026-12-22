@@ -38,7 +38,7 @@ final class RichPresenceManager {
 
     // Artwork fetch task - cancel previous if track changes mid-fetch
     private var artworkTask: Task<Void, Never>?
-    private var lastArtworkTrackName: String?
+    private var lastArtworkKey: [String]?
     private var lastArtworkURL: String?
 
     // Records when currentTrack.playerPosition was last captured so timestamps
@@ -114,8 +114,10 @@ final class RichPresenceManager {
         didSet {
             UserDefaults.standard.set(isEnabled, forKey: SettingsKey.enabled)
             if isEnabled {
-                if let track = currentTrack { updatePresence(for: track) }
+                if let track = currentTrack { handleTrackChange(track) }
             } else {
+                artworkTask?.cancel()
+                lastArtworkKey = nil
                 discord.clearActivity()
             }
         }
@@ -145,7 +147,7 @@ final class RichPresenceManager {
     var useListeningType: Bool {
         didSet {
             UserDefaults.standard.set(useListeningType, forKey: SettingsKey.useListeningType)
-            if let track = currentTrack { updatePresence(for: track) }
+            if let track = currentTrack { updatePresence(for: track, artworkURL: lastArtworkURL) }
         }
     }
 
@@ -189,8 +191,7 @@ final class RichPresenceManager {
     var discordClientID: String {
         didSet {
             UserDefaults.standard.set(discordClientID, forKey: SettingsKey.discordClientID)
-            discord.disconnect()
-            discord.connect()
+            discord.reconnect(clientID: discordClientID)
         }
     }
 
@@ -200,7 +201,7 @@ final class RichPresenceManager {
         guard let track else {
             artworkTask?.cancel()
             artworkTask = nil
-            lastArtworkTrackName = nil
+            lastArtworkKey = nil
             lastArtworkURL = nil
             print("[RichPresence] No track - clearing activity")
             discord.clearActivity()
@@ -218,7 +219,7 @@ final class RichPresenceManager {
         }
 
         // If this is the same track and artwork is already cached, skip the fetch
-        if largeImageMode == "albumart" && track.name == lastArtworkTrackName {
+        if largeImageMode == "albumart" && track.artworkKey == lastArtworkKey {
             updatePresence(for: track, artworkURL: lastArtworkURL)
             return
         }
@@ -228,7 +229,7 @@ final class RichPresenceManager {
         artworkTask = nil
 
         if largeImageMode == "albumart" {
-            lastArtworkTrackName = track.name
+            lastArtworkKey = track.artworkKey
             lastArtworkURL = nil
             // Send an immediate update with the fallback icon so Discord shows the
             // new track (with bar near 0) straight away, rather than waiting 1-3 s
@@ -236,16 +237,20 @@ final class RichPresenceManager {
             updatePresence(for: track, artworkURL: nil)
             artworkTask = Task { [weak self] in
                 guard let self else { return }
-                // Read storeURL from currentTrack at execution time — by the time the Swift
-                // cooperative thread pool runs this task, fetchDuration has almost certainly
-                // completed and populated currentTrack.storeURL for Apple Music tracks.
-                let artURL = await artworkFetcher.fetchArtworkURL(
-                    track: track.name, artist: track.artist, album: track.album
-                )
-                guard !Task.isCancelled else { return }
-                guard let current = currentTrack, current.name == track.name else { return }
-                lastArtworkURL = artURL
-                updatePresence(for: current, artworkURL: artURL)
+                do {
+                    let artURL = try await artworkFetcher.fetchArtworkURL(
+                        track: track.name, artist: track.artist, album: track.album
+                    )
+                    guard !Task.isCancelled, let current = currentTrack,
+                          current.artworkKey == track.artworkKey else { return }
+                    lastArtworkURL = artURL
+                    updatePresence(for: current, artworkURL: artURL)
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    print("[RichPresence] Artwork fetch failed: \(error)")
+                    // Forget the key so the next update for this track tries again.
+                    lastArtworkKey = nil
+                }
             }
         } else {
             updatePresence(for: track, artworkURL: nil)
