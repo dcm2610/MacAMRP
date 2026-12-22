@@ -2,168 +2,153 @@
 //  iTunesArtworkFetcher.swift
 //  MacAMRP
 //
-//  Fetches album artwork URLs and track metadata from the iTunes Search API.
+//  Finds album artwork URLs in Apple's public iTunes catalogue.
 //
 
 import Foundation
 
-// MARK: - iTunesArtworkFetcher
-
+/// Resolves a track to its album cover.
+///
+/// Rule: a cover is only returned when both the artist and the album title match.
+/// Showing the fallback icon is better than showing another album's cover.
 final class iTunesArtworkFetcher {
-    // Positive cache: key -> artwork URL
-    private var urlCache: [String: String] = [:]
-    // Negative cache: keys for which every search returned no usable result
-    private var missedKeys: Set<String> = []
-
-    // MARK: - Album Artwork
-
-    /// Returns a 600×600 album artwork URL, or nil if nothing is found.
-    ///
-    /// Strategy (in priority order):
-    ///  1. Direct iTunes lookup by Apple Music catalog album ID (from `storeURL`) — exact match
-    ///  2. Album text search — good when album metadata is present
-    ///  3. Song text search — fallback when album name is absent or album search returns nothing
-    func fetchArtworkURL(track: String, artist: String, album: String, storeURL: String? = nil) async -> String? {
-        let key = album.isEmpty
-            ? "trk:\(artist.lowercased()) - \(track.lowercased())"
-            : "alb:\(artist.lowercased()) - \(album.lowercased())"
-
-        if let cached = urlCache[key] { return cached }
-        if missedKeys.contains(key)   { return nil    }
-
-        // 1. Direct catalog lookup by album ID — take the first result since the ID is exact.
-        if let albumID = extractAlbumID(from: storeURL) {
-            let results = await iTunesLookup(id: albumID, entity: "album")
-            if let raw = results.first?["artworkUrl100"] as? String {
-                let url = raw.replacingOccurrences(of: "100x100bb", with: "600x600bb")
-                urlCache[key] = url
-                return url
-            }
-        }
-
-        // 2. Album text search — require a positive relevance score (no blind first-result fallback).
-        if !album.isEmpty {
-            let results = await iTunesSearch(query: "\(artist) \(album)", entity: "album")
-            if let url = pickAlbumArtwork(from: results, artist: artist, album: album) {
-                urlCache[key] = url
-                return url
-            }
-        }
-
-        // 3. Song text search — last resort (or primary when album name is unknown).
-        let results = await iTunesSearch(query: "\(artist) \(track)", entity: "song")
-        if let url = pickSongArtwork(from: results, artist: artist, track: track) {
-            urlCache[key] = url
-            return url
-        }
-
-        missedKeys.insert(key)
-        return nil
+    private struct Response: Decodable {
+        let results: [Item]
     }
 
-    // MARK: - Artist Image
+    private struct Item: Decodable {
+        let artistId: Int?
+        let artistName: String?
+        let collectionName: String?
+        let trackName: String?
+        let artworkUrl100: String?
 
-    /// Returns a 300×300 artist image URL, or nil if nothing is found.
-    func fetchArtistImageURL(artist: String) async -> String? {
-        let results = await iTunesSearch(query: artist, entity: "musicArtist")
-        let normArtist = artist.lowercased()
-        let match = results.first { result in
-            let name = (result["artistName"] as? String ?? "").lowercased()
-            return name.contains(normArtist) || normArtist.contains(name)
-        } ?? results.first
-
-        guard let raw = match?["artworkUrl100"] as? String else { return nil }
-        return raw.replacingOccurrences(of: "100x100bb", with: "300x300bb")
+        var artworkURL: String? {
+            artworkUrl100?.replacingOccurrences(of: "100x100bb", with: "600x600bb")
+        }
     }
 
-    // MARK: - URL Helpers
+    /// Completed lookups. A nil value means the catalogue has no match.
+    /// Failed requests are never stored, so they can be retried.
+    private var cache: [[String]: String?] = [:]
 
-    /// Extracts the numeric album ID from an Apple Music URL (the last non-query path component).
-    /// e.g. "https://music.apple.com/us/album/typhoons/1530743318?i=1530743323" → "1530743318"
-    private func extractAlbumID(from storeURL: String?) -> String? {
-        guard let storeURL,
-              let url = URL(string: storeURL),
-              url.host?.hasSuffix("music.apple.com") == true else { return nil }
-        let id = url.lastPathComponent
-        guard !id.isEmpty, id.allSatisfy({ $0.isNumber }) else { return nil }
-        return id
+    // MARK: - Lookup
+
+    /// Returns a 600×600 cover URL, or nil if the catalogue has no match.
+    /// Throws if a request fails or the task is cancelled.
+    func fetchArtworkURL(track: String, artist: String, album: String) async throws -> String? {
+        let key = album.isEmpty ? ["track", artist, track] : ["album", artist, album, track]
+        if let cached = cache[key] { return cached }
+
+        let url = album.isEmpty
+            ? try await findSongArtwork(track: track, artist: artist)
+            : try await findAlbumArtwork(track: track, artist: artist, album: album)
+        cache[key] = .some(url)
+        return url
+    }
+
+    private func findAlbumArtwork(track: String, artist: String, album: String) async throws -> String? {
+        // A different edition (e.g. Deluxe) is only used if no source has the exact title.
+        var otherEdition: String?
+
+        func exactMatch(in items: [Item]) -> String? {
+            let candidates = items.filter { Self.artistsMatch($0.artistName, artist) }
+            if let exact = candidates.first(where: {
+                $0.artworkURL != nil && Self.normalize($0.collectionName ?? "") == Self.normalize(album)
+            }) {
+                return exact.artworkURL
+            }
+            otherEdition = otherEdition ?? candidates.first {
+                $0.artworkURL != nil && Self.baseTitle($0.collectionName ?? "") == Self.baseTitle(album)
+            }?.artworkURL
+            return nil
+        }
+
+        // 1. Album search: one request, but Apple's index omits some albums.
+        if let url = exactMatch(in: try await search("\(artist) \(album)", entity: "album")) { return url }
+
+        // 2. The artist's discography, which includes albums that search omits.
+        let artistIDs = try await search(artist, entity: "musicArtist", limit: 10)
+            .filter { Self.normalize($0.artistName ?? "") == Self.normalize(artist) }
+            .compactMap(\.artistId)
+        for id in artistIDs.prefix(3) {
+            if let url = exactMatch(in: try await discography(artistID: id)) { return url }
+        }
+
+        // 3. Song search: covers compilations, whose album artist differs from the track artist.
+        if let url = exactMatch(in: try await search("\(artist) \(track)", entity: "song", limit: 50)) { return url }
+
+        return otherEdition
+    }
+
+    /// Used only when the album title is unknown.
+    private func findSongArtwork(track: String, artist: String) async throws -> String? {
+        try await search("\(artist) \(track)", entity: "song").first {
+            $0.artworkURL != nil
+                && Self.artistsMatch($0.artistName, artist)
+                && Self.normalize($0.trackName ?? "") == Self.normalize(track)
+        }?.artworkURL
     }
 
     // MARK: - Network
 
-    /// iTunes lookup API — fetches by ID. Pass `entity` to filter results, or nil for all.
-    private func iTunesLookup(id: String, entity: String?) async -> [[String: Any]] {
-        var urlString = "https://itunes.apple.com/lookup?id=\(id)&limit=5"
-        if let entity { urlString += "&entity=\(entity)" }
-        guard let url = URL(string: urlString) else { return [] }
-        do {
-            let (data, _) = try await URLSession.shared.data(from: url)
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let results = json["results"] as? [[String: Any]] else { return [] }
-            return results
-        } catch { return [] }
+    private func search(_ term: String, entity: String, limit: Int = 25) async throws -> [Item] {
+        try await request("search", ["term": term, "media": "music", "entity": entity, "limit": "\(limit)"])
     }
 
-    private func iTunesSearch(query: String, entity: String) async -> [[String: Any]] {
-        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://itunes.apple.com/search?term=\(encoded)&media=music&entity=\(entity)&limit=5")
-        else { return [] }
-        do {
-            let (data, _) = try await URLSession.shared.data(from: url)
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let results = json["results"] as? [[String: Any]] else { return [] }
-            return results
-        } catch { return [] }
+    private func discography(artistID: Int) async throws -> [Item] {
+        try await request("lookup", ["id": "\(artistID)", "entity": "album", "limit": "200"])
     }
 
-    // MARK: - Scoring / Picking
-
-    /// Picks the best album artwork from `entity=album` results using relevance scoring.
-    /// Returns nil if no result scores positively — callers should fall through to the next strategy.
-    private func pickAlbumArtwork(from results: [[String: Any]], artist: String, album: String) -> String? {
-        guard !results.isEmpty else { return nil }
-        let normAlbum  = album.lowercased()
-        let normArtist = artist.lowercased()
-
-        let scored: [(url: String, score: Int)] = results.compactMap { result in
-            guard let raw = result["artworkUrl100"] as? String else { return nil }
-            let resAlbum  = (result["collectionName"] as? String ?? "").lowercased()
-            let resArtist = (result["artistName"]     as? String ?? "").lowercased()
-
-            var score = 0
-            if !normAlbum.isEmpty && !resAlbum.isEmpty {
-                if resAlbum == normAlbum                     { score += 4 }
-                else if resAlbum.contains(normAlbum)         { score += 2 }
-                else if normAlbum.contains(resAlbum)         { score += 1 }
-            }
-            if !normArtist.isEmpty && !resArtist.isEmpty {
-                if resArtist.contains(normArtist) || normArtist.contains(resArtist) { score += 2 }
-            }
-            return score > 0 ? (raw, score) : nil
+    private func request(_ endpoint: String, _ parameters: [String: String]) async throws -> [Item] {
+        var components = URLComponents(string: "https://itunes.apple.com/\(endpoint)")!
+        var items = parameters.map { URLQueryItem(name: $0.key, value: $0.value) }
+        // Search the user's own storefront; the API defaults to the US.
+        if let region = Locale.current.region?.identifier, region.count == 2 {
+            items.append(URLQueryItem(name: "country", value: region))
         }
+        components.queryItems = items
+        // URLComponents leaves "+" as is, which the server would read as a space.
+        components.percentEncodedQuery = components.percentEncodedQuery?
+            .replacingOccurrences(of: "+", with: "%2B")
 
-        // No blind first-result fallback — require a positive match to avoid returning
-        // completely unrelated artwork when the search misfires.
-        guard let raw = scored.max(by: { $0.score < $1.score })?.url else { return nil }
-        return raw.replacingOccurrences(of: "100x100bb", with: "600x600bb")
+        let (data, response) = try await URLSession.shared.data(from: components.url!)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(Response.self, from: data).results
     }
 
-    /// Picks the best artwork from `entity=song` results.
-    /// Requires both track name and artist to match.
-    private func pickSongArtwork(from results: [[String: Any]], artist: String, track: String) -> String? {
-        guard !results.isEmpty else { return nil }
-        let normTrack  = track.lowercased()
-        let normArtist = artist.lowercased()
+    // MARK: - Matching
 
-        let match = results.first { result in
-            let resTrack  = (result["trackName"]  as? String ?? "").lowercased()
-            let resArtist = (result["artistName"] as? String ?? "").lowercased()
-            guard !resTrack.isEmpty, !resArtist.isEmpty else { return false }
-            let trackOK  = resTrack.contains(normTrack) || normTrack.contains(resTrack)
-            let artistOK = resArtist.contains(normArtist) || normArtist.contains(resArtist)
-            return trackOK && artistOK
-        }
-        guard let raw = match?["artworkUrl100"] as? String else { return nil }
-        return raw.replacingOccurrences(of: "100x100bb", with: "600x600bb")
+    /// Ignores case, accents and punctuation, and treats "&" as "and".
+    private static func normalize(_ text: String) -> String {
+        let folded = text
+            .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+            .replacingOccurrences(of: "&", with: " and ")
+            .replacingOccurrences(of: "['’‘]", with: "", options: .regularExpression)
+        let words = folded.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        // Titles made only of symbols (e.g. "÷") have no words, so compare them as they are.
+        return words.isEmpty ? folded.trimmingCharacters(in: .whitespaces) : words.joined(separator: " ")
+    }
+
+    /// The album title without "- Single" / "- EP" or an edition label.
+    /// Other brackets are kept: "(Taylor's Version)" is a different album.
+    private static func baseTitle(_ title: String) -> String {
+        let label = #"[^()\[\]]*\b(deluxe|expanded|remaster(ed)?|anniversary|bonus|special edition)\b[^()\[\]]*"#
+        let stripped = title
+            .replacingOccurrences(of: #"\s+-\s+(single|ep)\s*$"#, with: "",
+                                  options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"\s*[(\[]"# + label + #"[)\]]"#, with: "",
+                                  options: [.regularExpression, .caseInsensitive])
+        return normalize(stripped)
+    }
+
+    /// True if one name contains the other as whole words, so "A" matches "A & B"
+    /// but "Air" doesn't match "Fairground".
+    private static func artistsMatch(_ candidate: String?, _ artist: String) -> Bool {
+        let a = normalize(candidate ?? ""), b = normalize(artist)
+        guard !a.isEmpty, !b.isEmpty else { return false }
+        return " \(a) ".contains(" \(b) ") || " \(b) ".contains(" \(a) ")
     }
 }

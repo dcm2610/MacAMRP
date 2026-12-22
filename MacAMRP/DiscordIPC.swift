@@ -31,7 +31,8 @@ struct DiscordActivity {
 /// All operations are performed on an internal serial queue.
 @preconcurrency
 final class DiscordIPC: @unchecked Sendable {
-    private let clientID: String
+    // Accessed only on `queue` after init
+    private var clientID: String
     private let queue = DispatchQueue(label: "com.macamrp.discord-ipc", qos: .utility)
 
     private var socketFD: Int32 = -1
@@ -54,6 +55,15 @@ final class DiscordIPC: @unchecked Sendable {
 
     func connect() {
         queue.async { [weak self] in
+            self?.attemptConnection()
+        }
+    }
+
+    /// Drops the current connection and connects again as a different Discord application.
+    func reconnect(clientID: String) {
+        disconnect()
+        queue.async { [weak self] in
+            self?.clientID = clientID
             self?.attemptConnection()
         }
     }
@@ -108,6 +118,10 @@ final class DiscordIPC: @unchecked Sendable {
     private func tryConnect(path: String) -> Bool {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
+
+        // Without this, writing after Discord quits raises SIGPIPE and kills the app.
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)

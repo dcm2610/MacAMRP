@@ -280,7 +280,7 @@ struct SettingsView: View {
                 Text("Apple Music Rich Presence for macOS")
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.6))
-                Text("Version 1.1")
+                Text("Version 1.2")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.4))
             }
