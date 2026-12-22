@@ -92,7 +92,7 @@ The central `@Observable` class that owns all state. All settings are stored pro
 |---|---|---|---|
 | `isEnabled` | `richPresenceEnabled` | `true` | Clears activity when disabled |
 | `largeImageMode` | `largeImageMode` | `"albumart"` | `"albumart"` / `"applemusic"` / `"none"` |
-| `smallImageMode` | `smallImageMode` | `"applemusic"` | `"applemusic"` / `"none"` |
+| `smallImageMode` | `smallImageMode` | `"applemusic"` | `"artist"` / `"applemusic"` / `"none"` |
 | `showTimestamp` | `showTimestamp` | `true` | Progress bar via start+end timestamps |
 | `showArtistInState` | `showArtistInState` | `true` | Artist name on second line |
 | `artistAsPresenceName` | `artistAsPresenceName` | `false` | Sets `activity.name` to artist — Discord shows "Listening to [Artist]" |
@@ -111,7 +111,7 @@ The central `@Observable` class that owns all state. All settings are stored pro
 - `details` = track name (line 1)
 - `state` = artist name, or `"Artist · Paused"` when paused
 - `largeImageText` = album name
-- `smallImageText` = `"Apple Music"`
+- `smallImageText` = `"Apple Music"`, or the artist name when their photo is shown
 - `activity.name` = artist name (when `artistAsPresenceName` enabled) — overrides the Discord app name in the "Listening to" line
 
 **Timestamp anchoring:**
@@ -216,6 +216,11 @@ If none has the exact title, another edition of the same album (Deluxe, Remaster
 
 Requests use the storefront of the user's region. "No match" is cached; failed requests are not.
 
+**Artist photos** (`fetchArtistImageURL`): the iTunes API has none, so the photo is read from the `og:image` tag of `music.apple.com/{storefront}/artist/{artistId}`. This is a web page, not a documented API, so it may break if Apple changes it; the Apple Music icon is then shown.
+
+- Names aren't unique, so the artist ID comes from the matching song. A name search is the fallback, and if several artists share the name, one must have released the album.
+- Artists without a photo get an album cover in `og:image`. Real photos have `AMCArtistImages` in the path; anything else is ignored.
+
 ---
 
 ### AppIconRenderer.swift
@@ -248,7 +253,7 @@ SwiftUI view with three tabs: General, Display, About.
 - Window is 480×540, managed by `SettingsWindowController`
 
 **Display tab cards:**
-- **Images**: Large image picker (album art / Apple Music icon / none), Small image picker
+- **Images**: Large image picker (album art / Apple Music icon / none), Small image picker (artist photo / Apple Music icon / none)
 - **Text**: Show artist name toggle
 - **Activity Type**: "Listening to" toggle, "Show artist as presence name" toggle
 - **Timestamps**: Show progress bar toggle
@@ -307,8 +312,7 @@ Earlier versions scored results and accepted any positive score, so an artist ma
 
 ### Discord Small Image URLs
 
-- External URLs only show on the local Mac client; other Discord users see nothing
-- For cross-device visibility: upload image as an asset in the Discord Developer Portal → Rich Presence → Art Assets, use the key name string
+- External HTTPS URLs work and are visible to other Discord users (checked from a second account, 2026-12-22)
 - We use `"applemusic"` (pre-uploaded key) for the Apple Music icon
 
 ---
@@ -337,3 +341,4 @@ Requires macOS 26+ (Liquid Glass APIs, macOS 27 Beta targeted).
 - `1.0` — initial release
 - `1.1` — MediaRemote integration, macOS 26/27 resilience, artwork scorer fix, artist-as-presence-name
 - `1.2` — strict artwork matching with discography lookup, MediaRemote removed, Client ID and Discord disconnect fixes
+- `1.3` — artist photo option for the small image

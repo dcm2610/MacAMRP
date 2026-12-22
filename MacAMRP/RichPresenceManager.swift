@@ -19,7 +19,7 @@ enum SettingsKey {
     static let enabled = "richPresenceEnabled"
     static let useListeningType = "useListeningType"
     static let pauseBehaviour = "pauseBehaviour"
-    static let smallImageMode = "smallImageMode"  // "none", "artist"
+    static let smallImageMode = "smallImageMode"  // "artist", "applemusic", "none"
     static let artistAsPresenceName = "artistAsPresenceName"
 }
 
@@ -40,6 +40,11 @@ final class RichPresenceManager {
     private var artworkTask: Task<Void, Never>?
     private var lastArtworkKey: [String]?
     private var lastArtworkURL: String?
+
+    // Artist photo for the small image, fetched separately so neither image waits for the other
+    private var artistImageTask: Task<Void, Never>?
+    private var lastArtistImageKey: [String]?
+    private var lastArtistImageURL: String?
 
     // Records when currentTrack.playerPosition was last captured so timestamps
     // can be anchored correctly even when updatePresence is called seconds later.
@@ -104,6 +109,7 @@ final class RichPresenceManager {
 
     func stop() {
         artworkTask?.cancel()
+        resetArtistImage()
         discord.disconnect()
         musicObserver.stop()
     }
@@ -118,6 +124,7 @@ final class RichPresenceManager {
             } else {
                 artworkTask?.cancel()
                 lastArtworkKey = nil
+                resetArtistImage()
                 discord.clearActivity()
             }
         }
@@ -203,6 +210,7 @@ final class RichPresenceManager {
             artworkTask = nil
             lastArtworkKey = nil
             lastArtworkURL = nil
+            resetArtistImage()
             print("[RichPresence] No track - clearing activity")
             discord.clearActivity()
             return
@@ -217,6 +225,8 @@ final class RichPresenceManager {
             discord.clearActivity()
             return
         }
+
+        refreshArtistImage(for: track)
 
         // If this is the same track and artwork is already cached, skip the fetch
         if largeImageMode == "albumart" && track.artworkKey == lastArtworkKey {
@@ -255,6 +265,44 @@ final class RichPresenceManager {
         } else {
             updatePresence(for: track, artworkURL: nil)
         }
+    }
+
+    /// Starts a photo lookup when the artist or album changes. Callers send the immediate update.
+    private func refreshArtistImage(for track: TrackInfo) {
+        guard smallImageMode == "artist" else {
+            resetArtistImage()
+            return
+        }
+        let key = [track.artist, track.album]
+        guard key != lastArtistImageKey else { return }
+
+        resetArtistImage()
+        lastArtistImageKey = key
+        artistImageTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let url = try await artworkFetcher.fetchArtistImageURL(
+                    track: track.name, artist: track.artist, album: track.album
+                )
+                guard !Task.isCancelled, let url else { return }
+                lastArtistImageURL = url
+                // Don't bring back a presence that was hidden while the photo loaded.
+                guard let current = currentTrack, current.isPlaying || !hideWhenPaused else { return }
+                updatePresence(for: current, artworkURL: lastArtworkURL)
+            } catch {
+                guard !Task.isCancelled else { return }
+                print("[RichPresence] Artist photo fetch failed: \(error)")
+                // Forget the key so the next update tries again.
+                lastArtistImageKey = nil
+            }
+        }
+    }
+
+    private func resetArtistImage() {
+        artistImageTask?.cancel()
+        artistImageTask = nil
+        lastArtistImageKey = nil
+        lastArtistImageURL = nil
     }
 
     private func updatePresence(for track: TrackInfo, artworkURL: String? = nil) {
@@ -299,6 +347,13 @@ final class RichPresenceManager {
 
         // Small image
         switch smallImageMode {
+        case "artist" where lastArtistImageURL != nil:
+            activity.smallImageURL = lastArtistImageURL
+            activity.smallImageText = track.artist.truncated(to: 128)
+        case "artist":
+            // No photo (yet)
+            activity.smallImageURL = appleMusicIconURL
+            activity.smallImageText = "Apple Music"
         case "applemusic":
             activity.smallImageURL = appleMusicIconURL
             activity.smallImageText = "Apple Music"

@@ -2,7 +2,7 @@
 
 A macOS menu bar app that displays your currently playing Apple Music track as Discord Rich Presence.
 
-![macOS](https://img.shields.io/badge/macOS-26%2B-blue) ![Swift](https://img.shields.io/badge/Swift-6-orange) ![License](https://img.shields.io/badge/license-MIT-green) ![Version](https://img.shields.io/badge/version-1.2-brightgreen)
+![macOS](https://img.shields.io/badge/macOS-26%2B-blue) ![Swift](https://img.shields.io/badge/Swift-6-orange) ![License](https://img.shields.io/badge/license-MIT-green) ![Version](https://img.shields.io/badge/version-1.3-brightgreen)
 
 ## Features
 
@@ -41,6 +41,8 @@ MacAMRP gets track data from Apple Music through two public sources:
 
 Album artwork comes from the iTunes Search API: album search, then the artist's discography, then song search. If no result matches both the artist and the album, the Apple Music icon is shown instead.
 
+Artist photos come from the artist's public Apple Music page. If the artist can't be identified or has no photo, the Apple Music icon is shown instead.
+
 Discord communication happens over a local Unix socket (`/var/folders/.../discord-ipc-0`) using the Discord IPC protocol directly, with no OAuth or bot token required.
 
 ## macOS 26/27 Notes
@@ -57,7 +59,8 @@ Open the menu bar icon and click **Settings** to configure:
 | Activity type | "Playing" or "Listening to" |
 | Show artist as presence name | Replaces the app name with the artist (e.g. "Listening to Radiohead") |
 | Show artist name | Display artist on the second line of the presence card |
-| Large / small image | Album art, Apple Music icon, or none |
+| Large image | Album art, Apple Music icon, or none |
+| Small image | Artist photo, Apple Music icon, or none |
 | Show progress bar | Real-time playback position |
 | Hide when paused | Clear presence while music is paused |
 | Launch at login | Start MacAMRP automatically |
